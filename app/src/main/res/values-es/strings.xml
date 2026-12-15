@@ -106,6 +106,12 @@
     <string name="message_tuning_saved">Guardado. Se aplica en el próximo arranque.</string>
     <string name="message_tuning_saved_restart">Guardado. Reiniciando HaP para aplicarlo.</string>
     <string name="status_backend_blocked">⚠ Ace Stream bloqueado por tu red — activa una VPN (Warp) en este dispositivo</string>
+    <string name="status_idle_countdown">Sin canales · se apagará en %1$d min</string>
+    <string name="action_stop_server">Detener</string>
+    <string name="action_keep_alive">Mantener</string>
+    <string name="label_tuning_idle_stop">Apagar tras minutos sin ningún canal (0 = nunca)</string>
+    <string name="label_start_on_boot">Arrancar el servidor al encender</string>
+    <string name="tile_label">HaP</string>
     <string name="button_share_log">Compartir log completo</string>
     <string name="message_no_log_file">Todavía no hay archivo de log.</string>
     <string name="message_no_log">Sin eventos registrados.</string>

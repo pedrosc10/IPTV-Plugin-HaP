@@ -27,6 +27,7 @@ public class ProxySupervisorService extends Service {
     static final String ACTION_RESTART_PROXY = "com.jopsis.httpaceserveproxy.RESTART_PROXY";
     static final String ACTION_START_IPFS = "com.jopsis.httpaceserveproxy.START_IPFS";
     static final String ACTION_STOP_IPFS = "com.jopsis.httpaceserveproxy.STOP_IPFS";
+    static final String ACTION_KEEP_ALIVE = "com.jopsis.httpaceserveproxy.KEEP_ALIVE";
 
     private static final String CHANNEL_ID = "proxy";
     private static final int NOTIFICATION_ID = 42;
@@ -47,6 +48,8 @@ public class ProxySupervisorService extends Service {
     private int unhealthyTicks;
     private long lastRecoveryAt;
     private String lastNotificationText = "";
+    private volatile long lastStreamActivityAt;
+    private volatile boolean idleCountdownShown;
 
     @Override
     public void onCreate() {
@@ -59,9 +62,26 @@ public class ProxySupervisorService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null && !ServerTuning.serverOn(this)) {
+            // Sticky restart by Android after the server was stopped (or never started): stay off.
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         String action = intent == null ? ACTION_START : intent.getAction();
+        if (ACTION_KEEP_ALIVE.equals(action)) {
+            if (!serverWanted) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            lastStreamActivityAt = System.currentTimeMillis();
+            ServiceState.appendLog("idle timer reset by user");
+            ScheduledExecutorService w = watchdog;
+            if (w != null) w.execute(this::refreshStatusNotification);
+            return START_STICKY;
+        }
         if (ACTION_STOP.equals(action)) {
             startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.status_stopping), false));
+            ServerTuning.setServerOn(this, false);
             stopAll(true);
             serverWanted = false;
             stopWatchdog();
@@ -86,6 +106,8 @@ public class ProxySupervisorService extends Service {
         startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.status_starting), true));
         acquireKeepAwakeLocks();
         serverWanted = true;
+        ServerTuning.setServerOn(this, true);
+        lastStreamActivityAt = System.currentTimeMillis();
         startWatchdog();
         if (ACTION_RESTART_PROXY.equals(action)) {
             startProxyRestart();
@@ -94,8 +116,10 @@ public class ProxySupervisorService extends Service {
         if (ACTION_RESTART.equals(action)) {
             stopAll(false);
         }
-        startAll();
+        // IPFS first: playlist sources may live on the local IPFS gateway, and the
+        // proxy loads them as soon as it starts (see waitForIpfsBeforeProxy).
         maybeAutoStartIpfs();
+        startAll();
         return START_STICKY;
     }
 
@@ -146,6 +170,7 @@ public class ProxySupervisorService extends Service {
             ServiceState.aceRunning = waitForAceServe();
             if (!ServiceState.aceRunning) throw new IllegalStateException("AceServe did not open local ports");
 
+            waitForIpfsBeforeProxy();
             ServiceState.phase("Starting HTTPAceProxy");
             startProxyThread();
             if (!waitForProxyReady()) throw new IllegalStateException("HTTPAceProxy did not open local port");
@@ -424,6 +449,14 @@ public class ProxySupervisorService extends Service {
         return buildNotification(text, ServiceState.desiredRunning);
     }
 
+    private Notification.Action notificationAction(int icon, String title, String action, int requestCode) {
+        Intent intent = new Intent(this, ProxySupervisorService.class).setAction(action);
+        PendingIntent pending = PendingIntent.getService(this, requestCode, intent,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(this, icon), title, pending).build();
+    }
+
     private Notification buildNotification(String text, boolean persistent) {
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         NotificationChannel channel = new NotificationChannel(
@@ -435,15 +468,23 @@ public class ProxySupervisorService extends Service {
         Intent launchIntent = new Intent(this, HapConfigActivity.class);
         PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, PendingIntent.FLAG_IMMUTABLE);
 
-        Notification notification = new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("HaP")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(pendingIntent)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setAutoCancel(false)
-                .setOngoing(persistent)
-                .build();
+                .setOngoing(persistent);
+        if (persistent && serverWanted) {
+            builder.addAction(notificationAction(android.R.drawable.ic_media_pause,
+                    getString(R.string.action_stop_server), ACTION_STOP, 1));
+            if (idleCountdownShown) {
+                builder.addAction(notificationAction(android.R.drawable.ic_menu_recent_history,
+                        getString(R.string.action_keep_alive), ACTION_KEEP_ALIVE, 2));
+            }
+        }
+        Notification notification = builder.build();
         if (persistent) {
             notification.flags |= Notification.FLAG_ONGOING_EVENT | Notification.FLAG_NO_CLEAR;
         }
@@ -519,6 +560,10 @@ public class ProxySupervisorService extends Service {
         try {
             if (!serverWanted) return;
             if (isAlive(supervisorThread) || isAlive(proxyRestartThread)) return;
+            if (idleStopDue()) {
+                idleStop();
+                return;
+            }
             boolean aceUp = aceServe != null && aceServe.isRunning()
                     && HealthClient.waitForTcp("127.0.0.1", ACE_HTTP_PORT, 1500);
             boolean proxyUp = HealthClient.waitForTcp(ProxyExposure.LOCAL_HOST, ProxyExposure.PROXY_PORT, 1500);
@@ -546,31 +591,96 @@ public class ProxySupervisorService extends Service {
     }
 
     private void refreshStatusNotification() {
+        String text;
+        boolean idle = false;
         if (BackendBlockDetector.blocked) {
-            String warning = getString(R.string.status_backend_blocked);
-            if (!warning.equals(lastNotificationText)) {
-                lastNotificationText = warning;
-                updateNotification(warning);
-            }
-            return;
-        }
-        String text = ProxyExposure.notificationText(this);
-        try {
-            List<ConnectedClientsClient.Client> clients = ConnectedClientsClient.load();
-            if (!clients.isEmpty()) {
-                int peers = 0;
-                int speed = 0;
-                for (ConnectedClientsClient.Client client : clients) {
-                    peers = Math.max(peers, client.peers);
-                    speed = Math.max(speed, client.speedDownKbps);
+            text = getString(R.string.status_backend_blocked);
+        } else {
+            text = ProxyExposure.notificationText(this);
+            try {
+                List<ConnectedClientsClient.Client> clients = ConnectedClientsClient.load();
+                if (!clients.isEmpty()) {
+                    lastStreamActivityAt = System.currentTimeMillis();
+                    int peers = 0;
+                    int speed = 0;
+                    for (ConnectedClientsClient.Client client : clients) {
+                        peers = Math.max(peers, client.peers);
+                        speed = Math.max(speed, client.speedDownKbps);
+                    }
+                    text = text + " · " + getString(R.string.status_stream_details, clients.size(), peers, speed);
+                } else {
+                    int minutesLeft = idleMinutesLeft();
+                    if (minutesLeft >= 0) {
+                        idle = true;
+                        text = getString(R.string.status_idle_countdown, Math.max(1, minutesLeft));
+                    }
                 }
-                text = text + " · " + getString(R.string.status_stream_details, clients.size(), peers, speed);
+            } catch (Exception ignored) {
+                // Stats unavailable: keep the base text and don't count this as idle time.
+                lastStreamActivityAt = System.currentTimeMillis();
             }
-        } catch (Exception ignored) {
         }
-        if (!text.equals(lastNotificationText)) {
+        if (!text.equals(lastNotificationText) || idle != idleCountdownShown) {
             lastNotificationText = text;
+            idleCountdownShown = idle;
             updateNotification(text);
         }
+    }
+
+    /** Minutes until the idle auto-stop, or -1 when it is disabled. */
+    private int idleMinutesLeft() {
+        int limit = ServerTuning.idleStopMinutes(this);
+        if (limit <= 0) return -1;
+        long idleMs = System.currentTimeMillis() - lastStreamActivityAt;
+        return (int) Math.ceil((limit * 60_000L - idleMs) / 60_000.0);
+    }
+
+    private boolean idleStopDue() {
+        int limit = ServerTuning.idleStopMinutes(this);
+        return limit > 0 && System.currentTimeMillis() - lastStreamActivityAt >= limit * 60_000L;
+    }
+
+    /** Same as a manual stop, triggered after the configured minutes without any channel streaming. */
+    private void idleStop() {
+        // Re-check right before stopping: a channel may have started since the last tick.
+        try {
+            if (!ConnectedClientsClient.load().isEmpty()) {
+                lastStreamActivityAt = System.currentTimeMillis();
+                return;
+            }
+        } catch (Exception ignored) {
+            // Proxy not answering: nothing can be streaming through it.
+        }
+        ServiceState.appendLog("idle auto-stop: no channel streamed for "
+                + ServerTuning.idleStopMinutes(this) + " min");
+        serverWanted = false;
+        ServerTuning.setServerOn(this, false);
+        stopAll(true);
+        stopIpfsForShutdown();
+        releaseKeepAwakeLocks();
+        clearNotification();
+        stopSelf();
+        ScheduledExecutorService w;
+        synchronized (this) {
+            w = watchdog;
+            watchdog = null;
+        }
+        if (w != null) w.shutdown();
+    }
+
+    /**
+     * If IPFS is enabled, wait (bounded) for its gateway before starting the proxy,
+     * so playlist sources served from the local gateway load on the first try.
+     */
+    private void waitForIpfsBeforeProxy() throws InterruptedException {
+        if (!IpfsSettings.isEnabled(this)) return;
+        long deadline = System.currentTimeMillis() + 60_000;
+        ServiceState.phase("Waiting for IPFS");
+        while (System.currentTimeMillis() < deadline) {
+            if (ServiceState.ipfsRunning) return;
+            if ("Failed".equals(ServiceState.ipfsPhase)) break;
+            Thread.sleep(500);
+        }
+        ServiceState.appendLog("IPFS not ready; starting proxy anyway (IPFS sources may fail)");
     }
 }

@@ -12,6 +12,9 @@ public final class ExternalPlayerServerReceiver extends BroadcastReceiver {
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             return;
         }
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) ServerTuning.setServerOn(context, false);
+        // Manual start by default: only auto-start when the user opted in.
+        if (!ServerTuning.startOnBoot(context)) return;
         if (!HapBridge.isExternalPlayerServerEnabled(context)) return;
 
         ServiceState.appendLog("external player server auto-start: " + action);

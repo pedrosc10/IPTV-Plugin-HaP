@@ -100,6 +100,8 @@ public class HapConfigActivity extends Activity {
     private EditText tuningVideoTimeoutEdit;
     private EditText tuningReconnectsEdit;
     private EditText tuningLiveBufferEdit;
+    private EditText tuningIdleStopEdit;
+    private Switch startOnBootSwitch;
     private TextView tuningFeedbackView;
     private boolean batteryPromptShown;
     private EditText sourceNameEdit;
@@ -351,6 +353,17 @@ public class HapConfigActivity extends Activity {
         tuningVideoTimeoutEdit = tuningField(body, R.string.label_tuning_video_timeout, 8);
         tuningReconnectsEdit = tuningField(body, R.string.label_tuning_reconnects, 8);
         tuningLiveBufferEdit = tuningField(body, R.string.label_tuning_live_buffer, 8);
+        tuningIdleStopEdit = tuningField(body, R.string.label_tuning_idle_stop, 8);
+
+        LinearLayout bootRow = new LinearLayout(this);
+        bootRow.setOrientation(LinearLayout.HORIZONTAL);
+        bootRow.setGravity(Gravity.CENTER_VERTICAL);
+        bootRow.setPadding(0, dp(10), 0, 0);
+        body.addView(bootRow, matchWrap());
+        bootRow.addView(text(getString(R.string.label_start_on_boot), 13, COLOR_TEXT_PRIMARY, Typeface.NORMAL),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        startOnBootSwitch = new Switch(this);
+        bootRow.addView(startOnBootSwitch, wrapWrap());
 
         LinearLayout saveRow = new LinearLayout(this);
         saveRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -384,6 +397,8 @@ public class HapConfigActivity extends Activity {
         tuningVideoTimeoutEdit.setText(String.valueOf(ServerTuning.videoTimeout(this)));
         tuningReconnectsEdit.setText(String.valueOf(ServerTuning.reconnectAttempts(this)));
         tuningLiveBufferEdit.setText(String.valueOf(ServerTuning.liveBuffer(this)));
+        tuningIdleStopEdit.setText(String.valueOf(ServerTuning.idleStopMinutes(this)));
+        startOnBootSwitch.setChecked(ServerTuning.startOnBoot(this));
     }
 
     private void saveServerTuning() {
@@ -392,6 +407,8 @@ public class HapConfigActivity extends Activity {
         int reconnects = parseIntOrDefault(tuningReconnectsEdit.getText().toString(), ServerTuning.DEFAULT_RECONNECTS);
         int liveBuffer = parseIntOrDefault(tuningLiveBufferEdit.getText().toString(), ServerTuning.DEFAULT_LIVE_BUFFER);
         ServerTuning.save(this, clientTimeout, videoTimeout, reconnects, liveBuffer);
+        ServerTuning.setIdleStopMinutes(this, parseIntOrDefault(tuningIdleStopEdit.getText().toString(), ServerTuning.DEFAULT_IDLE_STOP));
+        ServerTuning.setStartOnBoot(this, startOnBootSwitch.isChecked());
         populateServerTuningFields();
         boolean running = HapBridge.status(this).desiredRunning;
         if (running) HapBridge.restart(this);
